@@ -7,6 +7,56 @@ export interface RetryOptions {
 }
 
 /**
+ * Thrown by retryUntilCondition when the condition is still false after the last attempt.
+ * `lastResult` holds the value returned by the last attempt.
+ */
+export class ConditionNotMetError<T = unknown> extends Error {
+  readonly lastResult: T;
+
+  constructor(lastResult: T) {
+    super("Condition not met");
+    this.name = "ConditionNotMetError";
+    this.lastResult = lastResult;
+  }
+}
+
+function assertCount(name: string, value: number, min: number): void {
+  if (value === Infinity || (Number.isInteger(value) && value >= min)) return;
+  throw new RangeError(`${name} must be an integer >= ${min} or Infinity, got ${value}`);
+}
+
+function assertDelay(name: string, value: number): void {
+  if (Number.isFinite(value) && value >= 0) return;
+  throw new RangeError(`${name} must be a finite number >= 0, got ${value}`);
+}
+
+function createAbortError(signal: AbortSignal): Error {
+  const err = new Error("Aborted") as Error & { cause?: unknown };
+  err.name = "AbortError";
+  err.cause = signal.reason;
+  return err;
+}
+
+/** Waits `ms`, rejecting early if the signal aborts. Always removes its listener and clears its timer. */
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(createAbortError(signal));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timeoutId);
+      reject(createAbortError(signal));
+    };
+    const timeoutId = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
  * Retries the provided function up to a specified number of times with exponential backoff.
  *
  * @param fn - The function to execute. Can be synchronous or asynchronous.
@@ -21,6 +71,8 @@ export interface RetryOptions {
  */
 export async function retry<T>(fn: () => Promise<T> | T, options: RetryOptions = {}): Promise<T> {
   const { retries = 3, delay = 500, factor = 2, onRetry, shouldRetry = () => true } = options;
+  assertCount("retries", retries, 0);
+  assertDelay("delay", delay);
 
   let attempt = 0;
   let currentDelay = delay;
@@ -64,6 +116,9 @@ export async function retryWithJitter<T>(
   options: RetryOptions & { jitter?: number } = {},
 ): Promise<T> {
   const { retries = 3, delay = 500, factor = 2, jitter = 100, onRetry, shouldRetry = () => true } = options;
+  assertCount("retries", retries, 0);
+  assertDelay("delay", delay);
+  assertDelay("jitter", jitter);
   let attempt = 0;
   let currentDelay = delay;
 
@@ -104,6 +159,8 @@ export async function retryWithTimeout<T>(
   options: RetryOptions & { timeout?: number } = {},
 ): Promise<T> {
   const { delay = 500, factor = 2, timeout = 2000, onRetry, shouldRetry = () => true } = options;
+  assertDelay("delay", delay);
+  assertDelay("timeout", timeout);
   let attempt = 0;
   let currentDelay = delay;
   const start = Date.now();
@@ -141,6 +198,7 @@ export async function retryWithSchedule<T>(
   options: Omit<RetryOptions, "delay" | "factor"> = {},
 ): Promise<T> {
   const { onRetry, shouldRetry = () => true } = options;
+  schedule.forEach((ms, i) => assertDelay(`schedule[${i}]`, ms));
   let attempt = 0;
 
   while (attempt <= schedule.length) {
@@ -161,32 +219,32 @@ export async function retryWithSchedule<T>(
 /**
  * Retries the provided function and aborts if the AbortSignal is triggered.
  *
- * @param fn - The function to execute.
+ * @param fn - The function to execute. Receives the signal so it can cancel its own work.
  * @param options - Retry options plus an AbortSignal.
  * @returns The result of the function if successful.
- * @throws The last error encountered or AbortError if aborted.
+ * @throws The last error encountered, or an Error named "AbortError" (message "Aborted",
+ *   `cause` = `signal.reason`) if the signal aborts before or between attempts.
  */
 export async function retryWithAbortSignal<T>(
-  fn: () => Promise<T> | T,
+  fn: (signal: AbortSignal) => Promise<T> | T,
   options: RetryOptions & { signal: AbortSignal },
 ): Promise<T> {
   const { retries = 3, delay = 500, factor = 2, onRetry, shouldRetry = () => true, signal } = options;
+  assertCount("retries", retries, 0);
+  assertDelay("delay", delay);
   let attempt = 0;
   let currentDelay = delay;
 
   while (attempt <= retries) {
-    if (signal.aborted) throw new Error("Aborted");
+    if (signal.aborted) throw createAbortError(signal);
     try {
-      return await fn();
+      return await fn(signal);
     } catch (err) {
       if (attempt === retries || !shouldRetry(err) || signal.aborted) {
         throw err;
       }
       onRetry?.(err, attempt + 1);
-      await Promise.race([
-        new Promise((res) => setTimeout(res, currentDelay)),
-        new Promise((_, rej) => signal.addEventListener("abort", () => rej(new Error("Aborted")), { once: true })),
-      ]);
+      await abortableSleep(currentDelay, signal);
       currentDelay *= factor;
       attempt++;
     }
@@ -206,9 +264,11 @@ export async function retryWithAbortSignal<T>(
 export async function retryWithMaxTotalAttempts<T>(
   fn: () => Promise<T> | T,
   maxAttempts: number = 3,
-  options: Omit<RetryOptions, "retries">,
+  options: Omit<RetryOptions, "retries"> = {},
 ): Promise<T> {
-  const { delay = 500, factor = 2, onRetry, shouldRetry = () => true } = options || {};
+  const { delay = 500, factor = 2, onRetry, shouldRetry = () => true } = options;
+  assertCount("maxAttempts", maxAttempts, 1);
+  assertDelay("delay", delay);
   let attempt = 0;
   let currentDelay = delay;
 
@@ -243,6 +303,7 @@ export async function retryWithPredicateDelay<T>(
   options: RetryOptions = {},
 ): Promise<T> {
   const { retries = 3, onRetry, shouldRetry = () => true } = options;
+  assertCount("retries", retries, 0);
   let attempt = 0;
 
   while (attempt <= retries) {
@@ -275,6 +336,9 @@ export async function retryWithRandomizedBackoff<T>(
   options: RetryOptions & { maxDelay?: number } = {},
 ): Promise<T> {
   const { retries = 3, delay = 500, maxDelay = 30000, onRetry, shouldRetry = () => true } = options;
+  assertCount("retries", retries, 0);
+  assertDelay("delay", delay);
+  assertDelay("maxDelay", maxDelay);
   let attempt = 0;
   let sleep = delay;
 
@@ -300,35 +364,43 @@ export async function retryWithRandomizedBackoff<T>(
  *
  * @param fn - The function to execute.
  * @param condition - Predicate (result) => boolean, must return true to stop retrying.
- * @param options - Retry options (retries, delay, factor, onRetry).
+ * @param options - Retry options (retries, delay, factor, onRetry, shouldRetry).
+ *   shouldRetry applies to errors thrown by fn or condition; an unmet condition is always retried.
  * @returns The result of the function if the condition is met.
- * @throws The last error encountered if all retries fail or condition is never met.
+ * @throws The last error thrown by fn, or ConditionNotMetError (with `lastResult`) if the condition is never met.
  */
 export async function retryUntilCondition<T>(
   fn: () => Promise<T> | T,
   condition: (result: T) => boolean,
   options: RetryOptions = {},
 ): Promise<T> {
-  const { retries = 3, delay = 500, factor = 2, onRetry } = options;
+  const { retries = 3, delay = 500, factor = 2, onRetry, shouldRetry = () => true } = options;
+  assertCount("retries", retries, 0);
+  assertDelay("delay", delay);
   let attempt = 0;
   let currentDelay = delay;
 
   while (attempt <= retries) {
+    let failure: unknown;
     try {
       const result = await fn();
       if (condition(result)) {
         return result;
       }
-      throw new Error("Condition not met");
+      failure = new ConditionNotMetError(result);
     } catch (err) {
-      if (attempt === retries) {
+      if (!shouldRetry(err)) {
         throw err;
       }
-      onRetry?.(err, attempt + 1);
-      await new Promise((res) => setTimeout(res, currentDelay));
-      currentDelay *= factor;
-      attempt++;
+      failure = err;
     }
+    if (attempt === retries) {
+      throw failure;
+    }
+    onRetry?.(failure, attempt + 1);
+    await new Promise((res) => setTimeout(res, currentDelay));
+    currentDelay *= factor;
+    attempt++;
   }
   throw new Error("Retry until condition failed unexpectedly.");
 }
@@ -353,6 +425,8 @@ export async function retryWithPredicate<T>(
   options: RetryOptions = {},
 ): Promise<T> {
   const { retries = 3, delay = 500, factor = 2, onRetry, shouldRetry = () => true } = options;
+  assertCount("retries", retries, 0);
+  assertDelay("delay", delay);
   let attempt = 0;
   let currentDelay = delay;
   let lastError: Error | null = null;
@@ -422,6 +496,8 @@ export async function retryWithCancellationToken<T>(
   options: RetryOptions & { cancellationToken: { cancelled: boolean } },
 ): Promise<T> {
   const { retries = 3, delay = 500, factor = 2, onRetry, shouldRetry = () => true, cancellationToken } = options;
+  assertCount("retries", retries, 0);
+  assertDelay("delay", delay);
   let attempt = 0;
   let currentDelay = delay;
 
@@ -489,23 +565,36 @@ export interface CustomExecutionOptions<T> extends RetryOptions {
  *   - delay: Initial delay in milliseconds before the first retry (default: 500).
  *   - factor: Multiplier for delay after each failed attempt (default: 2).
  *   - onRetry: Optional callback invoked after each failed attempt.
+ *   - shouldRetry: Optional predicate; receives the failure's error (or a generic "Operation failed" error).
+ *   If execute itself throws, that attempt counts as a failure with the thrown error.
  * @returns The result value if successful.
  * @throws The last error encountered if all retries fail.
  */
 export async function retryWithCustomExecution<T>(fn: () => any, options: CustomExecutionOptions<T>): Promise<T> {
-  const { retries = 3, delay = 500, factor = 2, onRetry, execute } = options;
+  const { retries = 3, delay = 500, factor = 2, onRetry, shouldRetry = () => true, execute } = options;
+  assertCount("retries", retries, 0);
+  assertDelay("delay", delay);
   let attempt = 0;
   let currentDelay = delay;
   let lastError: unknown = null;
 
   while (attempt <= retries) {
-    const result = await execute(fn);
+    let result: ExecutionResult<T>;
+    try {
+      result = await execute(fn);
+    } catch (err) {
+      result = { success: false, error: err };
+    }
 
     if (result.success) {
       return result.value as T;
     }
 
     lastError = result.error || new Error("Operation failed");
+
+    if (!shouldRetry(lastError)) {
+      throw lastError;
+    }
 
     if (attempt === retries) {
       if (result.error) throw result.error;

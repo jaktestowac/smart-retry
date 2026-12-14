@@ -81,20 +81,22 @@ All retry functions can handle both synchronous and asynchronous target function
 | `onRetry`     | `(err, attempt) => void` | `-`      | Hook called on every failed retry         |
 | `shouldRetry` | `(err) => boolean`       | `always` | Predicate to decide if error is retryable |
 
+Invalid options are rejected with a `RangeError` before `fn` runs: `retries` must be an integer `>= 0` (or `Infinity`), `maxAttempts` an integer `>= 1`, and delays, timeouts and schedule entries finite numbers `>= 0`.
+
 ### Provided Functions
 
 - **`retry`**: Standard exponential backoff retry.
 - **`retryWithJitter`**: Adds random jitter to delay.
 - **`retryWithTimeout`**: Retries until a total timeout is reached.
 - **`retryWithSchedule`**: Retries using a custom array of delays.
-- **`retryWithAbortSignal`**: Supports aborting with an `AbortSignal`.
+- **`retryWithAbortSignal`**: Supports aborting with an `AbortSignal`. `fn` receives the signal, so it can cancel its own work (e.g. pass it to `fetch`). An abort rejects at once with an error named `AbortError` whose `cause` is `signal.reason`.
 - **`retryWithPredicate`**: Stops retrying when a predicate function returns true.
 - **`retryWithCancellationToken`**: Stops retrying when a token object's `cancelled` property is true.
 - **`retryWithMaxTotalAttempts`**: Specify max total attempts (not just retries).
 - **`retryWithPredicateDelay`**: Custom delay logic per attempt.
 - **`retryWithRandomizedBackoff`**: Decorrelated jitter/randomized backoff.
-- **`retryUntilCondition`**: Retries until a user-provided predicate returns true.
-- **`retryWithCustomExecution`**: Uses custom execution logic instead of try/catch to evaluate success.
+- **`retryUntilCondition`**: Retries until a user-provided predicate returns true. If it never does, throws `ConditionNotMetError` with the last value in `lastResult`. `shouldRetry` applies to errors thrown by `fn`.
+- **`retryWithCustomExecution`**: Uses custom execution logic instead of try/catch to evaluate success. Honours `shouldRetry`; an `execute` that throws counts as a failed attempt.
 
 ---
 
